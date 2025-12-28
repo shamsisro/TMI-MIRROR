@@ -1,0 +1,169 @@
+import sqlite3
+import requests
+import hashlib
+import os
+from datetime import datetime, timedelta
+from flask import Flask, render_template_string, request, Response, redirect, url_for, session
+
+# --- CONFIGURATION ---
+TARGET_URL = "http://eprabhugyan.tolani.edu:8001/home"
+ACCESS_PIN = "1234" 
+DB_FILE = "/tmp/tmi_data.db" # Use /tmp for cloud compatibility (Ephemeral)
+
+app = Flask(__name__)
+app.secret_key = os.environ.get('SECRET_KEY', 'default_secret_key')
+
+# Track last check time in memory
+last_check_time = None
+
+# --- DATABASE SETUP ---
+def init_db():
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS updates 
+                 (id INTEGER PRIMARY KEY, title TEXT, link TEXT, 
+                  type TEXT, date_added TEXT, content_hash TEXT UNIQUE)''')
+    conn.commit()
+    conn.close()
+
+# --- THE CHECKER ENGINE ---
+def check_for_updates():
+    global last_check_time
+    
+    # Only check if 5 minutes have passed since last check
+    if last_check_time and datetime.now() < last_check_time + timedelta(minutes=5):
+        return
+
+    print(">>> Checking College Website...")
+    try:
+        response = requests.get(TARGET_URL, timeout=10)
+        if response.status_code == 200:
+            parse_and_store(response.text)
+            last_check_time = datetime.now()
+    except Exception as e:
+        print(f"Monitor Error: {e}")
+
+def parse_and_store(html_content):
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html_content, 'html.parser')
+    
+    conn = sqlite3.connect(DB_FILE)
+    c = conn.cursor()
+
+    # Logic: Find all items in the "Recent Submissions" or relevant list
+    items = soup.find_all('div', class_='artifact-description')
+    
+    for item in items:
+        try:
+            title_tag = item.find('h4', class_='artifact-title')
+            if not title_tag: continue
+            
+            title = title_tag.get_text(strip=True)
+            link_suffix = title_tag.find('a')['href']
+            full_link = f"http://eprabhugyan.tolani.edu:8001{link_suffix}"
+            unique_id = hashlib.md5(full_link.encode()).hexdigest()
+            
+            content_type = "notice"
+            if "jpg" in full_link.lower() or "png" in full_link.lower(): content_type = "image"
+            elif "mp4" in full_link.lower(): content_type = "video"
+
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            try:
+                c.execute("INSERT INTO updates (title, link, type, date_added, content_hash) VALUES (?, ?, ?, ?, ?)",
+                          (title, full_link, content_type, timestamp, unique_id))
+            except sqlite3.IntegrityError:
+                pass 
+        except:
+            continue
+    conn.commit()
+    conn.close()
+
+# --- ROUTES ---
+
+@app.route('/', methods=['GET'])
+def index():
+    # Initialize DB if it doesn't exist (Cloud restart handling)
+    init_db()
+    
+    # AUTO-CHECK: Check for updates whenever you load the page
+    check_for_updates()
+
+    logged_in = session.get('authenticated', False)
+    updates = []
+    
+    if logged_in:
+        conn = sqlite3.connect(DB_FILE)
+        c = conn.cursor()
+        c.execute("SELECT * FROM updates ORDER BY id DESC LIMIT 50")
+        updates = c.fetchall()
+        conn.close()
+    
+    return render_template_string(HTML_TEMPLATE, logged_in=logged_in, updates=updates)
+
+@app.route('/login', methods=['POST'])
+def login():
+    if request.form.get('pin') == ACCESS_PIN:
+        session['authenticated'] = True
+    return redirect(url_for('index'))
+
+@app.route('/logout')
+def logout():
+    session.pop('authenticated', None)
+    return redirect(url_for('index'))
+
+@app.route('/view')
+def view_media():
+    target_url = request.args.get('url')
+    if not target_url: return "No URL", 400
+    try:
+        # Stream content (Proxy)
+        req = requests.get(target_url, stream=True, timeout=10)
+        return Response(req.iter_content(chunk_size=1024), 
+                        content_type=req.headers.get('content-type'))
+    except:
+        return "Source Unavailable", 404
+
+# --- FRONTEND TEMPLATE (Compact) ---
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TMI Mirror</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>body { background-color: #0f172a; color: #e2e8f0; }</style>
+</head>
+<body class="flex flex-col items-center min-h-screen p-4">
+    {% if not logged_in %}
+    <div class="m-auto p-6 bg-slate-800 rounded-xl shadow-lg w-full max-w-xs text-center">
+        <h1 class="text-xl font-bold mb-4 text-cyan-400">TMI Login</h1>
+        <form method="POST" action="/login">
+            <input type="password" name="pin" placeholder="PIN" class="w-full p-2 mb-4 rounded text-black text-center" required>
+            <button class="w-full bg-cyan-600 p-2 rounded text-white font-bold">Open</button>
+        </form>
+    </div>
+    {% else %}
+    <nav class="w-full max-w-2xl flex justify-between items-center mb-6">
+        <div class="font-bold text-cyan-400">TMI MIRROR</div>
+        <a href="/logout" class="text-xs text-slate-500">LOCK</a>
+    </nav>
+    <div class="w-full max-w-2xl space-y-4">
+        {% for item in updates %}
+        <div class="bg-slate-800 p-4 rounded-lg shadow">
+            <h2 class="font-semibold text-white">{{ item[1] }}</h2>
+            <div class="text-xs text-slate-500 mb-3">{{ item[3] }} • {{ item[4] }}</div>
+            <a href="/view?url={{ item[2] }}" class="block bg-cyan-700 text-center py-2 rounded text-white text-sm">View Content</a>
+        </div>
+        {% else %}
+        <p class="text-center text-slate-500 mt-10">Scanning repository...</p>
+        {% endfor %}
+    </div>
+    {% endif %}
+</body>
+</html>
+"""
+
+if __name__ == '__main__':
+    app.run(debug=True)
